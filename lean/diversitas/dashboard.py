@@ -12,6 +12,7 @@ for p in (_PROJECT_ROOT, _VARIANT_ROOT):
 import datetime
 import math
 import os
+import threading
 import time
 import tomllib
 import numpy as np
@@ -21,7 +22,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
-from shared.data_source import fetch_candles, fetch_btc_daily, fetch_spx_daily
+from shared.data_source import fetch_candles, fetch_spx_daily
 try:
     from shared.data_source import BINANCE_HOSTS
 except ImportError:
@@ -33,9 +34,9 @@ except ImportError:
     BINANCE_HOSTS = ("https://api.binance.com/api/v3/klines",)
 from shared.warmup import trim_warmup, warmup_bars, required_history
 from shared.costs import turnover as shared_turnover
-from diversitas.config import LeanConfig, DEFAULT_CONFIG
-from diversitas.strategy import (run_strategy, build_summary, position,
-                                 traded_fraction, S_BULL, S_NEUTRAL, S_BEAR)
+from diversitas.config import LeanConfig, DEFAULT_CONFIG, BTC_V_TRENDU_75
+from diversitas.strategy import (run_strategy, build_summary, position, hedged_mask,
+                                 traded_fraction, next_position, S_BULL, S_NEUTRAL, S_BEAR)
 
 
 TRADING_DAYS = 365  # crypto default
@@ -66,6 +67,45 @@ _LIGHT = dict(
 )
 
 
+# ── Alt position mode (sidebar) ──────────────────────────────────────────────
+# Overrides on top of LeanConfig, so the page can show the same coin under the
+# optional rule from config.BTC_V_TRENDU_75.
+OSNOVA = "Danes (brez dodatkov)"
+PRAVILO_75 = "BTC že v trendu 75 % (do 40 dni)"
+NACINI: dict[str, dict] = {OSNOVA: {}, PRAVILO_75: BTC_V_TRENDU_75}
+OPOMBA_POSLI = ("Seznam, Win rate, Avg P&L in oznake BUY/SELL na grafu upoštevajo samo lasten signal. "
+                "Delne nakupe zaradi BTC in prilagoditve volatilnosti vidiš na grafu pod ceno; "
+                "donos, padec in izpostavljenost jih upoštevajo.")
+PRAVILO_OPIS = ("Izklopljeno: vsak kovanec gleda samo svoj signal, 5 % ali 100 %. "
+                "Vklopljeno: ko gre BTC v trend, alt pa še ne, alt dobi 75 % za največ 40 dni "
+                "ali do svojega nakupa (na grafu oranžno). Pri letni volatilnosti nad 90 % se "
+                "pozicija zmanjša, tudi pri BTC. Alt se ob izstopu BTC ne proda.")
+
+
+# Extra days loaded before a dated window. The held share depends on the past: the
+# 5 % left after an exit drifts with the price, and a partial position may have
+# begun before the window. With too little history the walk restarts at the edge;
+# on the 1-year view that moved the return by up to 0.4 points.
+PREDZGODOVINA = 400
+
+
+class _Izbor(threading.local):
+    """The rule the current page run uses. Per thread, because Streamlit runs every
+    open page in its own thread: a plain global would let one visitor's switch
+    change the numbers another visitor is just being shown."""
+    ime = OSNOVA
+
+
+_NACIN = _Izbor()
+
+
+def _cfg(nacin: str | None = None, **kw) -> LeanConfig:
+    """LeanConfig with the sidebar's alt mode applied (explicit kwargs win)."""
+    over = dict(NACINI.get(nacin or _NACIN.ime, {}))
+    over.update(kw)
+    return LeanConfig(**over)
+
+
 def _set_theme(dark: bool) -> None:
     global COL_BG, COL_PANEL, COL_BORDER, COL_GRID
     global COL_TEXT, COL_DIM, COL_VERY_DIM, COL_TEMPLATE
@@ -92,6 +132,11 @@ CRYPTO_SOURCE_CHAIN = ("binance", "coinbase")
 STOCK_SOURCE_CHAIN = ("yahoo",)
 # Assets that live on one venue only, because no other carries usable history.
 VENUE_ONLY = {"HYPE": ("hyperliquid",)}
+# Assets whose first venue does not follow the pin. Coinbase listed BNB only on
+# 2025-10-22, so three years of it do not exist there, and its thin book prints
+# lows no other venue saw (2026-01-27: 786 against 875-876 on six others).
+# Coinbase stays behind it as the backup, with the usual banner.
+FIRST_VENUE = {"BNB": "binance"}
 VENUES = ("binance", "coinbase", "yahoo")
 
 
@@ -149,7 +194,7 @@ def _source_chain(symbol: str) -> tuple[str, ...]:
     if symbol in VENUE_ONLY:
         return VENUE_ONLY[symbol]
     default = STOCK_SOURCE_CHAIN if symbol in STOCK_SYMBOLS else CRYPTO_SOURCE_CHAIN
-    pin = _pinned_source()
+    pin = FIRST_VENUE.get(symbol) or _pinned_source()
     if pin is None or symbol in STOCK_SYMBOLS:
         return default
     # The pin leads; whatever else was in the chain stays behind it as backup.
@@ -211,26 +256,31 @@ def _load_candles(symbol: str, bars: int) -> pd.DataFrame:
 
 @st.cache_data(ttl=60, show_spinner=False)
 def _load_btc(bars: int) -> pd.DataFrame:
-    """BTC za medsredstveni filter.
+    """BTC za signal altov in za BTC filter.
 
-    Ta funkcija je bila ob razdelitvi Lean od Full izgubljena, njeni klici pa
-    ne -- uporabljena je bila na treh mestih in definirana na nobenem, zato je
-    vsaka od teh poti koncala z `name '_load_btc' is not defined`.
-
-    Zakaj je tako dolgo ostalo neopazeno: vse tri poti so redke. Kljukica
-    `BTC cross-asset filter` je privzeto IZKLOPLJENA, najhujse okno se racuna
-    le, ce je filter vklopljen, gumb `Refresh now` pa vecina pusti pri miru,
-    ker samodejno osvezevanje ze tece. Kdor nicesar od tega ne stori, strani
-    nikoli ne zlomi.
+    Iste svece kot na strani BTC. Do 2026-12-27 je bral Binance in ob izpadu
+    tiho presel na drug vir, zato je lahko alt gledal drugacen BTC signal, kot
+    ga je kazala stran BTC.
     """
-    return fetch_btc_daily(bars=bars, config=DEFAULT_CONFIG)
+    return _load_candles("BTC", bars)
+
+
+def _btc_za(symbol: str, bars: int, use_btc_filter: bool, nacin: str = OSNOVA):
+    """BTC candles for this symbol's run, or None when nothing would read them:
+    only the BTC filter and the optional alt rule do."""
+    c = _cfg(nacin)
+    alt = symbol not in STOCK_SYMBOLS and symbol != "BTC"
+    if use_btc_filter or (alt and (c.alt_btc_hedged or c.alt_btc_mix)):
+        return _load_btc(bars)
+    return None
+
 
 @st.cache_data(ttl=60, show_spinner=False)
-def _run(symbol: str, bars: int, use_btc_filter: bool):
+def _run(symbol: str, bars: int, use_btc_filter: bool, nacin: str = OSNOVA):
     _td   = 252 if symbol in STOCK_SYMBOLS else TRADING_DAYS
-    cfg   = LeanConfig(use_btc_filter=use_btc_filter, trading_days=_td)
+    cfg   = _cfg(nacin, use_btc_filter=use_btc_filter, trading_days=_td)
     daily = _load_candles(symbol, bars)
-    btc   = _load_btc(bars) if use_btc_filter else None
+    btc   = _btc_za(symbol, bars, use_btc_filter, nacin)
     res   = run_strategy(daily, btc_daily=btc, config=cfg)
     # Keep the untrimmed frame. The first bar AFTER trimming needs the bar before
     # it to have a return at all, and that bar only exists here. Passing the
@@ -246,11 +296,11 @@ def _run(symbol: str, bars: int, use_btc_filter: bool):
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def _run_b(symbol: str, bars: int):
+def _run_b(symbol: str, bars: int, nacin: str = OSNOVA):
     _td   = 252 if symbol in STOCK_SYMBOLS else TRADING_DAYS
-    cfg   = LeanConfig(use_btc_filter=False, trading_days=_td)
+    cfg   = _cfg(nacin, use_btc_filter=False, trading_days=_td)
     daily = _load_candles(symbol, bars)
-    res   = run_strategy(daily, config=cfg)
+    res   = run_strategy(daily, btc_daily=_btc_za(symbol, bars, False, nacin), config=cfg)
     res.df = trim_warmup(res.df)
     return cfg, res
 
@@ -309,7 +359,7 @@ def _held_and_traded(src: pd.DataFrame, idx: pd.Index, bear_alloc_pct: float):
     silently permissive, so those bars carry signals the strategy would never
     have acted on and the drift path would start from the wrong place.
     """
-    cfg = LeanConfig(bear_alloc_pct=bear_alloc_pct)
+    cfg = _cfg(bear_alloc_pct=bear_alloc_pct)
     base = trim_warmup(src)
     held = position(base, cfg).reindex(idx)
     traded = traded_fraction(base, cfg).reindex(idx).fillna(0.0)
@@ -476,11 +526,12 @@ def _worst_windows_from_sr(sr: pd.Series, td: int, window: int = 365) -> dict:
 def _compute_worst_window(symbol: str, bars: int, use_btc_filter: bool,
                            bear_alloc_pct: float,
                            td: int, window: int = 365,
-                           fee_per_side_pct: float = 0.0) -> dict:
+                           fee_per_side_pct: float = 0.0,
+                           nacin: str = OSNOVA) -> dict:
     """Cached entry point — derives sr from a fresh strategy run."""
-    cfg    = LeanConfig(use_btc_filter=use_btc_filter, trading_days=td)
+    cfg    = _cfg(nacin, use_btc_filter=use_btc_filter, trading_days=td)
     daily  = _load_candles(symbol, bars)
-    btc    = _load_btc(bars) if use_btc_filter else None
+    btc    = _btc_za(symbol, bars, use_btc_filter, nacin)
     result = run_strategy(daily, btc_daily=btc, config=cfg)
     df     = trim_warmup(result.df)
     ret    = df["close"].pct_change().fillna(0.0)
@@ -957,6 +1008,9 @@ def _closes_at(symbol: str) -> str:
     return "16:00 New York" if symbol in STOCK_SYMBOLS else "00:00 UTC"
 
 
+ALLOC_PRAVILO = "Delež, ki se drži po zadnjem zaprtju v oknu, z vklopljenim pravilom 75 % in omejitvijo volatilnosti."
+
+
 def _status_bar(s: dict, symbol: str, cfg: LeanConfig) -> str:
     sig_col  = COL_BULL if s["signal"] == "BULL" else COL_BEAR
     reg_col  = {"BULL": COL_BULL, "HEDGED": COL_NEUTRAL, "BEAR": COL_BEAR}[s["regime"]]
@@ -965,7 +1019,8 @@ def _status_bar(s: dict, symbol: str, cfg: LeanConfig) -> str:
     rsi_val  = s["rsi"]
     rsi_txt  = f"{rsi_val:.1f}" if not pd.isna(rsi_val) else "—"
     rsi_col  = COL_BEAR if rsi_val > 70 else COL_BULL if rsi_val < 35 else COL_DIM
-    alloc_txt = f'{s["target_alloc"]:.0f}%'
+    # `position_next` is set only when the optional rule sizes the position.
+    alloc_txt = f'{s.get("position_next", s["target_alloc"]):.0f}%'
     vol_txt  = f'{s["annual_vol"]:.1f}%'
     close_txt = f'${s["close"]:,.2f}'
     date_txt = f'{s["time"]:%Y-%m-%d}'
@@ -1069,6 +1124,7 @@ def _status_bar(s: dict, symbol: str, cfg: LeanConfig) -> str:
                "Above 70 = overbought (red). Below 35 = oversold (green). "
                "Used as a secondary indicator — RSI alone does not trigger entries or exits.")
         + item("Alloc", chip(alloc_txt, COL_BLUE),
+               ALLOC_PRAVILO if cfg.alt_btc_hedged else
                "Target allocation. Binary: 100% = fully long (BULL signal), 0% = cash (BEAR). "
                "No partial positions — the strategy is always either fully in or fully out.")
         + item("Vol", chip(vol_txt, COL_DIM),
@@ -1090,7 +1146,8 @@ def _status_bar(s: dict, symbol: str, cfg: LeanConfig) -> str:
 # ── price chart ───────────────────────────────────────────────────────────────
 
 def _build_price_chart(df: pd.DataFrame, symbol: str,
-                       bear_alloc_pct: float = DEFAULT_CONFIG.bear_alloc_pct) -> go.Figure:
+                       bear_alloc_pct: float = DEFAULT_CONFIG.bear_alloc_pct,
+                       df_full: "pd.DataFrame | None" = None) -> go.Figure:
     fig = make_subplots(
         rows=2, cols=1, shared_xaxes=True,
         row_heights=[0.80, 0.20], vertical_spacing=0.03,
@@ -1104,6 +1161,17 @@ def _build_price_chart(df: pd.DataFrame, symbol: str,
         fig.add_vrect(x0=seg.index[0], x1=seg.index[-1],
                       fillcolor=f"rgba({r},{g},{b},0.04)",
                       line_width=0, layer="below", row=1, col=1)
+
+    # Optional rule: shade the days the alt sits at the partial position.
+    _c = _cfg()
+    if _c.alt_btc_hedged and "btc_prev_signal_state" in df.columns:
+        _src = trim_warmup(df if df_full is None else df_full)
+        _h = pd.Series(hedged_mask(_src, _c), index=_src.index).reindex(df.index)
+        _hg = (_h != _h.shift(1)).cumsum()
+        for _, seg in df[_h].groupby(_hg[_h]):
+            fig.add_vrect(x0=seg.index[0], x1=seg.index[-1] + pd.Timedelta(days=1),
+                          fillcolor="rgba(255,152,0,0.16)", line_width=0,
+                          layer="below", row=1, col=1)
 
     fig.add_trace(go.Candlestick(
         x=df.index, open=df["open"], high=df["high"],
@@ -1193,9 +1261,10 @@ def _build_price_chart(df: pd.DataFrame, symbol: str,
     # Allocation subplot (step line)
     # The REAL held share, bar by bar, not the instruction. While flat the
     # holding is a fixed number of coins, so its share slides with the price.
-    alloc = (position(trim_warmup(df),
-                      LeanConfig(bear_alloc_pct=bear_alloc_pct))
-             .reindex(df.index).to_numpy() * 100.0)
+    # `df_full`, when given, starts the walk before the window, so the chart shows
+    # the same share the metrics are computed from and not one restarted at its edge.
+    alloc = (_held_and_traded(df if df_full is None else df_full, df.index, bear_alloc_pct)[0]
+             .to_numpy() * 100.0)
     fig.add_trace(go.Scatter(
         x=df.index, y=alloc, mode="lines",
         line=dict(color=COL_BLUE, width=1.8),
@@ -1396,12 +1465,13 @@ def _build_equity_chart_portfolio(sym_a: str, sym_b: str,
 
 def _build_monthly_heatmap(df: pd.DataFrame, bear_alloc_pct: float = DEFAULT_CONFIG.bear_alloc_pct,
                             port_ret: "pd.Series | None" = None,
-                            title: str = "Monthly returns · strategy (%)") -> go.Figure:
+                            title: str = "Monthly returns · strategy (%)",
+                           df_full: "pd.DataFrame | None" = None) -> go.Figure:
     if port_ret is not None:
         strat_ret = port_ret
     else:
         ret = df["close"].pct_change().fillna(0.0)
-        pos, _ = _held_and_traded(df, df.index, bear_alloc_pct)
+        pos, _ = _held_and_traded(df if df_full is None else df_full, df.index, bear_alloc_pct)
         strat_ret = pd.Series(ret.values * pos.to_numpy(), index=ret.index)
     monthly = strat_ret.resample("ME").apply(lambda x: (1 + x).prod() - 1) * 100
     years = sorted(monthly.index.year.unique())
@@ -1506,12 +1576,13 @@ def _build_signal_timeline_dual(df_a: pd.DataFrame, df_b: pd.DataFrame,
 def _build_rolling_sharpe(df: pd.DataFrame, bear_alloc_pct: float = DEFAULT_CONFIG.bear_alloc_pct,
                            port_ret: "pd.Series | None" = None,
                            title: str = "Rolling 90-day Sharpe ratio",
-                           td: int = TRADING_DAYS) -> go.Figure:
+                           td: int = TRADING_DAYS,
+                          df_full: "pd.DataFrame | None" = None) -> go.Figure:
     if port_ret is not None:
         strat_ret = port_ret
     else:
         ret = df["close"].pct_change().fillna(0.0)
-        pos, _ = _held_and_traded(df, df.index, bear_alloc_pct)
+        pos, _ = _held_and_traded(df if df_full is None else df_full, df.index, bear_alloc_pct)
         strat_ret = pd.Series(ret.values * pos.to_numpy(), index=ret.index)
     bh_ret = df["close"].pct_change().fillna(0.0)
     window = 90
@@ -2049,6 +2120,97 @@ def exit_gates(last: pd.Series, cfg: LeanConfig) -> list:
     return gates
 
 
+
+KNJIGA_UTEZI = {"BTC": 0.50, "ETH": 0.10, "SOL": 0.10, "BNB": 0.10, "LINK": 0.10, "HYPE": 0.10}
+
+
+def _sleeve_window(symbol: str, bars: int, nacin: str, bear_alloc_pct: float,
+                   date_from, date_to):
+    """(ret, held, traded) of one coin under `nacin`, cut to the user's window."""
+    cfg = _cfg(nacin, bear_alloc_pct=bear_alloc_pct)
+    daily = _load_candles(symbol, bars)
+    base = trim_warmup(run_strategy(daily, btc_daily=_btc_za(symbol, bars, False, nacin), config=cfg).df)
+    held, traded = position(base, cfg), traded_fraction(base, cfg)
+    ret = base["close"].pct_change().fillna(0.0)
+    m = pd.Series(True, index=base.index)
+    if date_from is not None:
+        m &= base.index >= pd.Timestamp(date_from, tz=base.index.tz)
+    if date_to is not None:
+        m &= base.index <= pd.Timestamp(date_to, tz=base.index.tz) + pd.Timedelta(days=1)
+    return ret[m], held[m], traded[m]
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _primerjava_nacinov(symbols: tuple, bars: int, bear_alloc_pct: float, fee_pct: float,
+                        date_from, date_to) -> pd.DataFrame:
+    """One row per mode: trades and results, for one coin or the whole book.
+
+    A trade is a day on which anything is bought or sold (traded > 0), counted
+    per coin. For the book the coins are weighted as in KNJIGA_UTEZI and never
+    rebalanced against each other, the same as testing/scripts/zadnjih5.py.
+    """
+    w = {s: (KNJIGA_UTEZI.get(s, 0.0) if len(symbols) > 1 else 1.0) for s in symbols}
+    tot_w = sum(w.values()) or 1.0
+    rows = []
+    for nacin in NACINI:
+        parts, n_tr, days = {}, 0, 0
+        for s in symbols:
+            try:
+                ret, held, traded = _sleeve_window(s, bars, nacin, bear_alloc_pct, date_from, date_to)
+            except Exception:
+                continue
+            parts[s] = (ret, held, traded)
+            n_tr += int((traded > 1e-6).sum())
+            days = max(days, len(ret))
+        if not parts:
+            continue
+        idx = max((p[0].index for p in parts.values()), key=len)
+        val = pd.Series(0.0, index=idx)
+        for s, (ret, held, traded) in parts.items():
+            sr = (held * ret - traded * fee_pct / 100.0).reindex(idx).fillna(0.0)
+            val = val + w[s] / tot_w * (1.0 + sr).cumprod()
+        val = val.where(val > 0)
+        bk = val.pct_change().fillna(val.iloc[0] - 1.0)
+        st_ = _stats(bk, TRADING_DAYS)
+        let = max(days / 365.0, 1e-9)
+        izp = float(np.mean([p[1].mean() for p in parts.values()])) * 100.0
+        rows.append({
+            "Način": nacin,
+            "Poslov": n_tr,
+            "Poslov na leto": round(n_tr / let, 1),
+            "Na kovanec na leto": round(n_tr / let / len(parts), 1),
+            "Dni med posli (kovanec)": round(days * len(parts) / n_tr) if n_tr else None,
+            "10.000 € →": round(float(val.iloc[-1]) * 10000),
+            "Letni donos %": round(st_["cagr"] * 100, 1),
+            "Najhujši padec %": round(st_["max_dd"] * 100, 1),
+            "Povprečno v trgu %": round(izp, 1),
+        })
+    out = pd.DataFrame(rows)
+    if not out.empty:
+        base = out.loc[out["Način"] == OSNOVA, "Poslov na leto"]
+        if len(base):
+            out["Več poslov na leto kot danes"] = (out["Poslov na leto"] - float(base.iloc[0])).round(1)
+    return out
+
+
+def _render_primerjava(symbol: str, bars: int, bear_alloc_pct: float, fee_pct: float,
+                       date_from, date_to) -> None:
+    st.markdown(_section_label("Primerjava načinov pozicij"), unsafe_allow_html=True)
+    st.caption(
+        "Ista strategija brez pravila 75 % in z njim. Posel je vsak dan, ko se "
+        "kupi ali proda karkoli. Cilj: v povprečju največ en posel na kovanec na tri tedne "
+        "(okoli 17 na leto). Okno je enako kot zgoraj."
+    )
+    t1, t2 = st.tabs([f"Samo {symbol}", "Cela knjiga (BTC 50 %, alti po 10 %)"])
+    with t1:
+        st.dataframe(_primerjava_nacinov((symbol,), bars, bear_alloc_pct, fee_pct, date_from, date_to),
+                     hide_index=True, width="stretch")
+    with t2:
+        if st.toggle("Izračunaj celo knjigo (naloži 6 kovancev)", value=False, key="lean_primerjava_knjiga"):
+            st.dataframe(_primerjava_nacinov(tuple(KNJIGA_UTEZI), bars, bear_alloc_pct, fee_pct,
+                                             date_from, date_to),
+                         hide_index=True, width="stretch")
+
 def _render_gates_and_status(df: pd.DataFrame, s: dict, cfg: LeanConfig,
                               symbol: str) -> None:
     """Entry gates · exit gates · status detail — 3-column layout."""
@@ -2143,9 +2305,24 @@ def main() -> None:
     )
 
     _set_theme(st.session_state.get("lean_dark_theme", True))
+    # Text colour for Streamlit's own widgets (radio options, expanders, tabs,
+    # captions, markdown): they keep the base theme's dark ink otherwise, which
+    # is unreadable on the dark background. Inline-styled HTML keeps its colour.
+    _txt = "#ffffff" if st.session_state.get("lean_dark_theme", True) else COL_TEXT
 
     st.markdown(
         f"""<style>
+        .stApp p, .stApp li, .stApp label, .stApp summary, .stApp summary span,
+        .stApp [data-testid="stMarkdownContainer"], .stApp [data-testid="stCaptionContainer"],
+        .stApp [data-testid="stRadio"] label p, .stApp [data-testid="stRadio"] div,
+        .stApp [data-testid="stExpander"] summary p, .stApp button[data-baseweb="tab"] p,
+        .stApp [data-testid="stMetricValue"], .stApp [data-testid="stMetricLabel"] p,
+        .stApp [data-testid="stTable"] td, .stApp [data-testid="stTable"] th {{color:{_txt}}}
+        .stApp [data-testid="stCaptionContainer"] {{opacity:0.85}}
+        .stApp [data-testid="stExpander"] details {{border-color:{COL_BORDER};background:{COL_PANEL}}}
+        .stApp [data-testid="stExpander"] summary {{background:{COL_PANEL} !important}}
+        .stApp [data-testid="stExpander"] summary:hover {{background:{COL_BORDER} !important}}
+        .stApp [data-testid="stExpander"] summary svg {{fill:{_txt};color:{_txt}}}
         header[data-testid="stHeader"] {{display:none !important}}
         div.block-container {{padding-top:0.5rem;padding-bottom:0.8rem;max-width:1600px}}
         .stApp {{background:{COL_BG}}}
@@ -2180,7 +2357,7 @@ def main() -> None:
         # ── Asset ──────────────────────────────────────────────────────────────
         symbol = st.selectbox(
             "Symbol", list(DEFAULT_CONFIG.symbol_map.keys()), index=0,
-            help="Asset to analyze. Data fetched from Binance (primary) or yfinance (fallback).",
+            help="Asset to analyze. Prices from Coinbase; BNB from Binance, HYPE from Hyperliquid, equities from Yahoo.",
         )
         st.markdown(
             f'<div style="background:{COL_BULL}1a;border-left:3px solid {COL_BULL};'
@@ -2192,6 +2369,10 @@ def main() -> None:
 
         # ── Strategy filters ───────────────────────────────────────────────────
         with st.expander("Strategy filters", expanded=True):
+            nacin = PRAVILO_75 if st.toggle(
+                "Alt kupi z BTC: 75 %, do 40 dni", value=False, key="lean_pravilo_75",
+                help=PRAVILO_OPIS) else OSNOVA
+            _NACIN.ime = nacin
             use_btc_filter = st.checkbox(
                 "BTC cross-asset filter", value=False,
                 help="When ON the strategy only signals BULL if BTC is also in a bull regime. "
@@ -2303,7 +2484,7 @@ def main() -> None:
         st.divider()
         st.markdown(
             f"<div style='color:{COL_VERY_DIM};font-size:10px;line-height:1.6'>"
-            f"Data · Binance primary, yfinance fallback<br>Cache · 60 s TTL</div>",
+            f"Data · Coinbase (BNB Binance, HYPE Hyperliquid)<br>Cache · 60 s TTL</div>",
             unsafe_allow_html=True,
         )
 
@@ -2315,7 +2496,7 @@ def main() -> None:
     # cannot drift if a moving average is lengthened.
     _warm = required_history(LeanConfig())
     if date_from is not None:
-        _days = (datetime.date.today() - date_from).days + _warm
+        _days = (datetime.date.today() - date_from).days + _warm + PREDZGODOVINA
         bars  = max(600, ((_days // 100) + 1) * 100)
     else:
         bars = 2000 + _warm
@@ -2324,7 +2505,7 @@ def main() -> None:
     td = 252 if symbol in STOCK_SYMBOLS else TRADING_DAYS
 
     try:
-        cfg, daily, result = _run(symbol, bars, use_btc_filter)
+        cfg, daily, result = _run(symbol, bars, use_btc_filter, nacin)
     except Exception as e:
         st.error(f"Data load failed for {symbol}: {e}")
         st.stop()
@@ -2395,6 +2576,18 @@ def main() -> None:
                                 fee_per_side_pct=fee_per_side)
     is_bull  = (_prev_state(df) == S_BULL).astype(float)
     exposure = (is_bull * 100 + (1 - is_bull) * bear_alloc).mean()
+    # With the rule on, the share is no longer signal-or-floor: read what is held.
+    pravilo = nacin != OSNOVA
+    if pravilo:
+        exposure = _held_and_traded(df_full, df.index, bear_alloc)[0].mean() * 100
+        s["position_next"] = 100 * next_position(result.df.loc[:df.index[-1]],
+                                                 _cfg(bear_alloc_pct=bear_alloc))
+        if symbol != "BTC" and symbol not in STOCK_SYMBOLS:
+            _btc = _load_btc(bars)
+            if _btc.attrs.get("fell_back_from"):
+                st.warning(f"BTC za signal altov je z rezervnega vira `{_btc.attrs['source']}`, "
+                           f"ker `{_btc.attrs['fell_back_from']}` ni odgovoril.")
+    full_a = df_full if pravilo else None
 
     # ── portfolio mode: load & compute Asset B ────────────────────────────────
     m_a = m_b = m_port = None
@@ -2404,7 +2597,7 @@ def main() -> None:
     trades_b: list[dict] = []
     if portfolio_mode:
         try:
-            cfg_b, result_b = _run_b(sym_b, bars)
+            cfg_b, result_b = _run_b(sym_b, bars, nacin)
         except Exception as e:
             st.error(f"Data load failed for {sym_b}: {e}")
             st.stop()
@@ -2425,6 +2618,8 @@ def main() -> None:
             fee_per_side_pct=fee_per_side)
         is_bull_b = (_prev_state(df_b_al) == S_BULL).astype(float)
         exp_b = (is_bull_b * 100 + (1 - is_bull_b) * bear_alloc).mean()
+        if pravilo:
+            exp_b = _held_and_traded(df_b_full, df_b_al.index, bear_alloc)[0].mean() * 100
         trades_b = _build_trade_ledger(df_b)
 
     # ── S&P 500 benchmark (skip when SPY is selected — SPY already IS the index)
@@ -2449,7 +2644,7 @@ def main() -> None:
     try:
         worst_w = _compute_worst_window(
             symbol, bars, use_btc_filter, float(bear_alloc), td,
-            window=td, fee_per_side_pct=fee_per_side)
+            window=td, fee_per_side_pct=fee_per_side, nacin=nacin)
     except Exception:
         pass
     if portfolio_mode and sym_b:
@@ -2457,7 +2652,7 @@ def main() -> None:
             td_b_worst = 252 if sym_b in STOCK_SYMBOLS else TRADING_DAYS
             worst_w_b = _compute_worst_window(
                 sym_b, bars, False, float(bear_alloc), td_b_worst,
-                window=td_b_worst, fee_per_side_pct=fee_per_side)
+                window=td_b_worst, fee_per_side_pct=fee_per_side, nacin=nacin)
         except Exception:
             pass
 
@@ -2516,10 +2711,11 @@ def main() -> None:
             _pc_labels.append(_spx_tab_label)
         _pc_tabs = st.tabs(_pc_labels)
         with _pc_tabs[0]:
-            st.plotly_chart(_build_price_chart(df, symbol, bear_alloc),
+            st.plotly_chart(_build_price_chart(df, symbol, bear_alloc, df_full=full_a),
                             width="stretch", key="pc_a")
         with _pc_tabs[1]:
-            st.plotly_chart(_build_price_chart(df_b_al, sym_b, bear_alloc),
+            st.plotly_chart(_build_price_chart(df_b_al, sym_b, bear_alloc,
+                                               df_full=df_b_full if pravilo else None),
                             width="stretch", key="pc_b")
         if _spx_tab_label:
             with _pc_tabs[2]:
@@ -2533,13 +2729,13 @@ def main() -> None:
         if len(_pc_labels) > 1:
             _pc_tabs = st.tabs(_pc_labels)
             with _pc_tabs[0]:
-                st.plotly_chart(_build_price_chart(df, symbol, bear_alloc),
+                st.plotly_chart(_build_price_chart(df, symbol, bear_alloc, df_full=full_a),
                                 width="stretch", key="pc_single")
             with _pc_tabs[1]:
                 st.markdown(_render_spx_bar(spx_m), unsafe_allow_html=True)
                 st.plotly_chart(_build_spx_chart(spx_eq), width="stretch", key="pc_spx_single")
         else:
-            st.plotly_chart(_build_price_chart(df, symbol, bear_alloc),
+            st.plotly_chart(_build_price_chart(df, symbol, bear_alloc, df_full=full_a),
                             width="stretch", key="pc_only")
 
     # ── gates + status (tabs in portfolio mode) ───────────────────────────────
@@ -2635,12 +2831,12 @@ def main() -> None:
     with a_left:
         st.plotly_chart(
             _build_rolling_sharpe(df, bear_alloc, port_ret=port_ret,
-                                  title=_sharpe_title, td=td),
+                                  title=_sharpe_title, td=td, df_full=full_a),
             width="stretch", key="sharpe",
         )
     with a_right:
         st.plotly_chart(
-            _build_monthly_heatmap(df, bear_alloc, port_ret=port_ret, title=_heat_title),
+            _build_monthly_heatmap(df, bear_alloc, port_ret=port_ret, title=_heat_title, df_full=full_a),
             width="stretch", key="heatmap",
         )
 
@@ -2707,6 +2903,8 @@ def main() -> None:
             )
         st.markdown(_render_trade_ledger(trades, n=n_trades), unsafe_allow_html=True)
 
+        if pravilo:
+            st.caption(OPOMBA_POSLI)
         t_left, t_right = st.columns(2, gap="medium")
         with t_left:
             st.plotly_chart(_build_trade_distribution(trades),
@@ -2714,6 +2912,12 @@ def main() -> None:
         with t_right:
             st.plotly_chart(_build_trade_scatter(trades),
                             width="stretch", key="tscat_single")
+
+    if symbol not in STOCK_SYMBOLS:
+        try:
+            _render_primerjava(symbol, bars, float(bear_alloc), float(fee_per_side), date_from, date_to)
+        except Exception as e:  # noqa: BLE001
+            st.caption(f"Primerjava načinov ni na voljo: {e}")
 
     # Spell out the exact window the numbers above were computed on. Without this
     # the dashboard (live data, rolling `bars` fetch) and a written report (frozen

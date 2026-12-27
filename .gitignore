@@ -34,3 +34,6 @@ testing/results/
 
 # Live signal exports
 signals/
+
+# ICONOMI API keys (copy iconomi_keys.example.toml)
+iconomi_keys.toml

@@ -14,7 +14,7 @@ they simply no longer decide anything. See `config.py` for the evidence and for
 the four parameter values at which vol_shock happened to be inert.
 """
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 import math
 
@@ -32,6 +32,9 @@ from .config import LeanConfig, DEFAULT_CONFIG
 # `required_history` is unaffected (still 220).
 MA_MED_LEN = 50
 VOL_LOOKBACK = 20
+# Lookback for vol targeting (position sizing, not the signal). 60 days as in the
+# measurement that adopted it; a constant, not a knob, for the same reason as above.
+VOL_TARGET_LOOKBACK = 60
 
 # State codes
 S_BULL = 1
@@ -95,6 +98,12 @@ def compute_features(daily: pd.DataFrame, btc_daily: Optional[pd.DataFrame],
     df["annual_vol"] = daily_std * math.sqrt(cfg.trading_days) * 100.0
     vol_avg50 = ind.sma(df["annual_vol"], 50)
     df["vol_avg50"] = vol_avg50
+    # 60-day annualised vol, in percent. Read by `_sleeve_path` (vol targeting,
+    # config.use_vol_sizing) one bar late, so a position never uses the close it
+    # is held over. Computed here on the full history so trimming the warm-up
+    # does not leave the first 60 bars of a trimmed frame without a value.
+    df["vol60"] = log_ret.rolling(VOL_TARGET_LOOKBACK).std() * math.sqrt(cfg.trading_days) * 100.0
+    df["vol60_prev"] = df["vol60"].shift(1)
 
     # --- BTC filter (optional) ---
     if cfg.use_btc_filter and btc_daily is not None and not btc_daily.empty:
@@ -238,9 +247,9 @@ def run_state_machine(df: pd.DataFrame, cfg: LeanConfig) -> pd.DataFrame:
         # Deliberate deviation from Pine: Pine's targetAlloc is the
         # vol-scaled `100 * volScale` value (e.g. 50 % when vol = 2× target).
         # We treat the signal as the source of truth — fully in or fully
-        # out. `use_vol_sizing` and `target_vol_pct` are kept in Config for
-        # future use (e.g. position-sizing layers) but no longer modulate
-        # the dashboard's reported allocation.
+        # out. When switched on, `use_vol_sizing` / `target_vol_pct` size
+        # the position, but in `position()` / `_sleeve_path`, not here:
+        # target_alloc stays the binary signal, the held share is sized there.
         target_alloc[i] = 100.0 if cur_sig == S_BULL else 0.0
 
         signal_changed[i] = (cur_sig != prev_sig)
@@ -306,31 +315,133 @@ def run_strategy(daily: pd.DataFrame,
                  config: LeanConfig = DEFAULT_CONFIG) -> StrategyResult:
     df = compute_features(daily, btc_daily, config)
     df = run_state_machine(df, config)
-    return StrategyResult(df=df, summary=build_summary(df))
+    if (config.alt_btc_mix or config.alt_btc_hedged) and btc_daily is not None and not btc_daily.empty:
+        # BTC's own Lean signal, run on BTC's full history with the same config
+        # (but without the BTC filter, which on BTC would be circular), aligned
+        # to this coin's bars. The previous bar's value is materialised here,
+        # before any trimming, for the same reason trim_warmup materialises
+        # prev_signal_state: a shift after slicing loses the first bar.
+        bcfg = replace(config, use_btc_filter=False)
+        b = run_state_machine(compute_features(btc_daily, None, bcfg), bcfg)["signal_state"]
+        b = b.reindex(df.index).ffill()
+        df["btc_signal_state"] = b
+        df["btc_prev_signal_state"] = b.shift(1)
+        # Lets hedged_mask tell on the FIRST bar of a trimmed frame whether BTC's
+        # trend began there or had been running for months.
+        df["btc_prev2_signal_state"] = b.shift(2)
+    summary = build_summary(df)
+    summary["position_next"] = next_position(df, config) * 100.0
+    return StrategyResult(df=df, summary=summary)
 
 
-def _sleeve_path(df: pd.DataFrame, config: LeanConfig):
-    """Walk the two sleeves bar by bar and return (held, traded).
+def next_position(df: pd.DataFrame, config: LeanConfig = DEFAULT_CONFIG) -> float:
+    """Share of capital to hold on the NEXT bar, after today's close.
 
-    The holding is NOT rebalanced. An exit sells down to the floor once and the
-    remainder is then left alone, so its share of the portfolio moves with the
-    price: it grows when the asset rises and shrinks when it falls. On BTC it has
-    ranged from 1.6 % to 6.9 % while flat.
-
-    `traded` is therefore not the change in `held`. Drift changes the share
-    without a trade, and charging for it would price a transaction that never
-    happens. Only the two rebalances at a signal switch cost anything.
+    `target_alloc` is the binary signal. Since the mix and vol targeting it is no
+    longer what is held, so a page that shows it as the allocation would say
+    100 % while the instruction is, say, 52 %. This walks the same sleeve path one
+    bar further, with today's signals and today's vol as "yesterday's", so the
+    band and the drift are applied exactly as `position()` will apply them.
     """
-    # `prev_signal_state` is materialised by trim_warmup, so a caller handing in
-    # an untrimmed frame does not have it. Shift here rather than raise: the
-    # dashboard passes the untrimmed frame so that the first bar of the window
-    # has a real return, and it should not have to care which columns that frame
-    # happens to carry.
+    from shared.warmup import trim_warmup   # local: keeps the module import light
+    try:
+        base = trim_warmup(df) if "prev_signal_state" not in df.columns else df
+    except ValueError:              # history shorter than the 200-day MA: no position yet
+        return float("nan")
+    if base.empty:
+        return float("nan")
+    last = base.iloc[-1]
+    nxt = {c: last[c] for c in base.columns}
+    nxt["prev_signal_state"] = last["signal_state"]
+    if "btc_signal_state" in base.columns:
+        nxt["btc_prev_signal_state"] = last["btc_signal_state"]
+    if "vol60" in base.columns:
+        nxt["vol60_prev"] = last["vol60"]
+    nxt["prev_close"] = last["close"]
+    ext = pd.concat([base, pd.DataFrame([nxt], index=[base.index[-1] + pd.Timedelta(days=1)])])
+    return float(position(ext, config).iloc[-1])
+
+
+def hedged_mask(df: pd.DataFrame, config: LeanConfig) -> np.ndarray:
+    """Bars on which an alt holds the partial "BTC already in trend" position.
+
+    Unlimited (hedged_max_days = 0): every bar where BTC was BULL yesterday and
+    the alt was not. Limited: the partial starts on a bar where BTC's BULL begins
+    while the alt is not BULL, and holds while the alt is still not BULL, for at
+    most `hedged_max_days` bars and while the loss from the close before the
+    start, measured at YESTERDAY's close, stays above -hedged_stop_pct %.
+    Every decision uses only closes up to yesterday.
+    """
+    n = len(df)
+    if "btc_prev_signal_state" not in df.columns:
+        return np.zeros(n, bool)
+    prev = df["prev_signal_state"] if "prev_signal_state" in df.columns else df["signal_state"].shift(1)
+    own = (prev == S_BULL).to_numpy()
+    btc = (df["btc_prev_signal_state"] == S_BULL).to_numpy()
+    days = int(getattr(config, "hedged_max_days", 0) or 0)
+    if days <= 0:
+        return btc & ~own
+    if n and "btc_prev2_signal_state" in df.columns:
+        btc_before = df["btc_prev2_signal_state"].iloc[0] == S_BULL
+    else:
+        btc_before = False
+    stop = -abs(float(getattr(config, "hedged_stop_pct", 0.0) or 0.0)) / 100.0
+    close = df["close"].to_numpy(float)
+    pc = df["prev_close"].to_numpy(float) if "prev_close" in df.columns else np.r_[np.nan, close[:-1]]
+    out = np.zeros(n, bool)
+    i = 0
+    while i < n:
+        if btc[i] and not own[i] and not (btc[i - 1] if i else btc_before):
+            p0 = close[i - 1] if i > 0 else pc[0]
+            j = i
+            while j < n and j - i < days and not own[j] and (
+                    j == i or stop >= 0 or not np.isfinite(p0) or close[j - 1] / p0 - 1 > stop):
+                out[j] = True
+                j += 1
+            i = max(j, i + 1)
+        else:
+            i += 1
+    return out
+
+
+def _levels(df: pd.DataFrame, config: LeanConfig) -> np.ndarray:
+    """Target level per bar before vol scaling: 1, a blend, or the floor.
+
+    Own signal only, unless `alt_btc_mix` is on and the frame carries BTC's
+    signal (run_strategy adds it when the caller passes `btc_daily`). Then the
+    level is the average of the two signals, with the floor as the zero.
+    """
     if "prev_signal_state" in df.columns:
         prev = df["prev_signal_state"]
     else:
         prev = df["signal_state"].shift(1)
-    bull = (prev == S_BULL).to_numpy()
+    own = (prev == S_BULL).to_numpy()
+    floor = float(config.bear_alloc_pct) / 100.0
+    if config.alt_btc_hedged and "btc_prev_signal_state" in df.columns:
+        part = hedged_mask(df, config)
+        return np.where(own, 1.0, np.where(part, float(config.hedged_pct) / 100.0, floor))
+    if config.alt_btc_mix and "btc_prev_signal_state" in df.columns:
+        btc = (df["btc_prev_signal_state"] == S_BULL).to_numpy()
+        return np.where(own & btc, 1.0, np.where(own | btc, 0.5 + floor / 2.0, floor))
+    return np.where(own, 1.0, floor)
+
+
+def _sleeve_path(df: pd.DataFrame, config: LeanConfig):
+    """Walk the sleeve bar by bar and return (held, traded).
+
+    The holding is NOT rebalanced while the level stands, so its share moves
+    with the price: the floor grows when the asset rises and shrinks when it
+    falls. On BTC it has ranged from 1.6 % to 6.9 % while flat.
+
+    A trade happens when the level changes (a signal switch, or for an alt one
+    of its two signals) and, with vol targeting on, when the vol-scaled target
+    has drifted more than `vol_band_pct` points from the held share. `traded` is
+    therefore not the change in `held`: drift is not a trade and is not charged.
+
+    With `use_vol_sizing` and `alt_btc_mix` both off this is exactly the old
+    binary walk (floor or full), which the tests pin.
+    """
+    level = _levels(df, config)
     floor = float(config.bear_alloc_pct) / 100.0
     # The same returns the P&L is computed from, including on the first bar.
     # `pct_change` alone gives that bar a NaN, because on a trimmed frame its
@@ -344,20 +455,39 @@ def _sleeve_path(df: pd.DataFrame, config: LeanConfig):
     if "prev_close" in df.columns and pd.notna(df["prev_close"].iloc[0]):
         r.iloc[0] = df["close"].iloc[0] / df["prev_close"].iloc[0] - 1.0
     ret = r.fillna(0.0).to_numpy(float)
-    n = len(bull)
+
+    if config.use_vol_sizing and "vol60_prev" in df.columns:
+        # Yesterday's vol: the decision is taken at yesterday's close. Bars
+        # without 60 days of history are not scaled.
+        vol = df["vol60_prev"].to_numpy(float)
+        ok = np.isfinite(vol) & (vol > 0)
+        scale = np.ones(len(vol))
+        scale[ok] = np.minimum(1.0, config.target_vol_pct / vol[ok])
+        target = np.where(level > floor + 1e-12, level * scale, level)
+        band = float(config.vol_band_pct) / 100.0
+        use_band = True
+    else:
+        target = level
+        band = 0.0
+        use_band = False
+
+    n = len(level)
     held = np.empty(n)
     traded = np.zeros(n)
-
-    v_asset = 1.0 if bull[0] else floor
-    v_cash = 0.0 if bull[0] else 1.0 - floor
-    prev = bull[0]
+    v_asset = target[0]
+    v_cash = 1.0 - target[0]
+    lev = level[0]
+    min_gap = int(getattr(config, "vol_min_days", 0) or 0)
+    last = -10**9
     for i in range(n):
-        if bull[i] != prev:
-            total = v_asset + v_cash
-            target = total if bull[i] else floor * total
-            traded[i] = abs(target - v_asset) / total
-            v_asset, v_cash = target, total - target
-            prev = bull[i]
+        total = v_asset + v_cash
+        cur = v_asset / total
+        vol_trade = use_band and abs(target[i] - cur) > band and (i - last) >= min_gap
+        if level[i] != lev or vol_trade:
+            traded[i] = abs(target[i] - cur)
+            v_asset, v_cash = target[i] * total, (1.0 - target[i]) * total
+            lev = level[i]
+            last = i
         total = v_asset + v_cash
         held[i] = v_asset / total
         v_asset *= (1.0 + ret[i])       # only the asset sleeve moves

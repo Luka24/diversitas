@@ -244,3 +244,17 @@ def test_engine_run_and_dashboard_see_the_same_frame(frozen):
     assert a.index.equals(b.index)
     assert (a["signal_state"].to_numpy() == b["signal_state"].to_numpy()).all()
     assert (a["target_alloc"].to_numpy() == b["target_alloc"].to_numpy()).all()
+
+
+def test_bnb_leads_with_binance_and_alts_read_the_same_btc_as_the_btc_page(monkeypatch):
+    from diversitas import dashboard as dash
+    monkeypatch.setenv("DIVERSITAS_PRICE_SOURCE", "coinbase")
+    assert dash._source_chain("BNB") == ("binance", "coinbase")
+    assert dash._source_chain("ETH") == ("coinbase", "binance")
+    asked = []
+    monkeypatch.setattr(dash, "_load_candles", lambda s, b: asked.append((s, b)) or "btc")
+    assert dash._load_btc.__wrapped__(777) == "btc" and asked == [("BTC", 777)]
+    monkeypatch.setattr(dash, "_load_btc", lambda b: "btc")
+    assert dash._btc_za("ETH", 500, False) is None                       # default: nothing reads it
+    assert dash._btc_za("ETH", 500, False, dash.PRAVILO_75) == "btc"
+    assert dash._btc_za("BTC", 500, False, dash.PRAVILO_75) is None

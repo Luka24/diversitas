@@ -35,9 +35,60 @@ class LeanConfig:
     reentry_hold: int = 15
     exit_grace_bars: int = 3
 
-    # Sizing (additive, off the signal path)
-    use_vol_sizing: bool = True
-    target_vol_pct: float = 50.0
+    # Sizing (additive, off the signal path). OFF by default: each coin follows
+    # its own signal, floor or full. MIX+V90 (testing/porocilo_hedged_vstop.md,
+    # part 8) was the default from 2026-12-14 to 2026-12-27; the user withdrew it.
+    # The rule the dashboards can switch on is `BTC_V_TRENDU_75` below.
+    #
+    # Volatility targeting. When the level is above the floor, the held share is
+    # level x min(1, target_vol_pct / vol60), where vol60 is the annualised
+    # 60-day volatility of log returns up to YESTERDAY's close. No leverage: it
+    # can only shrink a position. The floor is never scaled.
+    #
+    # A trade happens on a level change (signal) and otherwise only when the
+    # target differs from the held share by more than `vol_band_pct` points
+    # (Carver's 10 % buffer), so the scaling does not trade every day.
+    #
+    # Before 2026-12-14 these two fields existed but did nothing (the target was
+    # 50 % and nothing read it). Pine's 20-day vol sizing is NOT this rule.
+    use_vol_sizing: bool = False
+    target_vol_pct: float = 90.0
+    vol_band_pct: float = 10.0
+    # Minimum days between two vol-only rebalances (a signal change always
+    # trades). 0 = no limit, the band alone decides. Lets the scaling be held
+    # to roughly one trade every few weeks per asset.
+    vol_min_days: int = 0
+
+    # Alt sizing by two signals, MIX (withdrawn 2026-12-27, see above). For a coin that
+    # is not BTC, and only when the caller passes `btc_daily`, the level is the
+    # average of the coin's own signal and BTC's Lean signal:
+    #     both BULL -> 1,  one BULL -> 0.5 + floor/2,  none -> floor
+    # Without `btc_daily` (BTC itself, stock ETFs, the per-coin dashboard) the
+    # level stays binary, own signal only.
+    #
+    # Measured on the book (BTC 50 %, ETH/SOL/BNB/LINK/HYPE 10 % each, 0.30 %
+    # per side, 2016-12 to 2026-11), together with vol targeting 90 %:
+    #     today      CAGR 42.3 %  MaxDD -40.5 %  Sortino 1.96  Calmar 1.04
+    #     MIX+V90    CAGR 46.1 %  MaxDD -31.7 %  Sortino 2.13  Calmar 1.45
+    # Better on all nine metrics over the full window and since 2020; worse in
+    # the 2023-06..2025-03 validation window (CAGR -1.3 pt, MaxDD -2 pt). NOT
+    # proven by the project's strict criterion (Sortino CI contains zero).
+    alt_btc_mix: bool = False
+
+    # HEDGED "BTC already in trend" (H5 in testing/porocilo_hedged_vstop.md),
+    # OFF in production, under live tracking until 2027-11 (predreg_spremljanje).
+    # For a coin that is not BTC, when the caller passes `btc_daily`: own BULL ->
+    # full; own not BULL but BTC BULL -> `hedged_pct`; neither -> floor. Takes
+    # precedence over `alt_btc_mix` when both are on.
+    alt_btc_hedged: bool = False
+    hedged_pct: float = 50.0
+    # Limits on the partial position (testing/porocilo_iskanje_vstopov.md). With
+    # hedged_max_days > 0 the partial starts only when BTC turns BULL while the
+    # alt is not, and lasts at most this many days, until the alt's own entry, or
+    # until it has lost more than hedged_stop_pct % (measured close to close up to
+    # yesterday; 0 = no stop). hedged_max_days = 0 keeps the unlimited rule above.
+    hedged_max_days: int = 0
+    hedged_stop_pct: float = 0.0
 
     # Permanent BTC floor. When the signal says out, this much stays invested,
     # so an exit sells 95 % rather than 100 %:
@@ -172,5 +223,15 @@ class LeanConfig:
         "GLD":  {"yahoo": "GLD"},    # Gold ETF
     })
 
+
+# "BTC already in trend, 75 %, at most 40 days", an optional rule, OFF by default.
+# Overrides on top of LeanConfig, in one place so every page and test uses the
+# same rule: an alt whose own signal is out holds 75 % when BTC's trend starts,
+# for at most 40 days or until its own entry. No stop on a loss, and it is not
+# sold when BTC leaves. Vol targeting at 90 % is part of the rule as measured
+# (testing/data/agresivno_delezi.json, "A 75 V90") and also applies to BTC.
+BTC_V_TRENDU_75 = dict(alt_btc_mix=False, alt_btc_hedged=True, hedged_pct=75.0,
+                       hedged_max_days=40, hedged_stop_pct=0.0,
+                       use_vol_sizing=True, target_vol_pct=90.0, vol_band_pct=10.0)
 
 DEFAULT_CONFIG = LeanConfig()

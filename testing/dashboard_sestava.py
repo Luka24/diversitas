@@ -26,7 +26,7 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 
-from diversitas.config import LeanConfig
+from diversitas.config import BTC_V_TRENDU_75, LeanConfig
 from diversitas.strategy import position, run_strategy, traded_fraction
 from shared.data_source import DEFAULT_SYMBOL_MAP, fetch_candles
 from shared.warmup import trim_warmup
@@ -75,15 +75,17 @@ def _cene(simboli: tuple[str, ...]) -> dict:
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def _signali(simboli: tuple[str, ...], _cene_d: dict) -> dict:
+def _signali(simboli: tuple[str, ...], _cene_d: dict, pravilo: bool = False) -> dict:
     sm = dict(DEFAULT_SYMBOL_MAP)
     sm["HYPE"] = {"hyperliquid": "HYPE"}
-    cfg = replace(LeanConfig(), symbol_map=sm)
+    cfg = replace(LeanConfig(), symbol_map=sm, **(BTC_V_TRENDU_75 if pravilo else {}))
     out = {}
     for s in simboli:
         if s == "SPY":
             continue                # samo primerjava, strategija ga ne trguje
-        df = trim_warmup(run_strategy(_cene_d[s], config=cfg).df)
+        # BTC signal rabi samo izbirno pravilo; brez njega se ne uporabi.
+        btc = _cene_d.get("BTC") if s != "BTC" else None
+        df = trim_warmup(run_strategy(_cene_d[s], btc_daily=btc, config=cfg).df)
         out[s] = (position(df, cfg), traded_fraction(df, cfg).fillna(0.0))
     return out
 
@@ -394,7 +396,10 @@ def main() -> None:
         st.header("Nastavitve")
         vsi = ["BTC", "ETH", "SOL", "LINK", "BNB", "HYPE", "XRP", "SPY"]
         CENE = _cene(tuple(vsi))
-        SIG = _signali(tuple(vsi), CENE)
+        pravilo = st.toggle("Alt kupi z BTC: 75 %, do 40 dni", value=False, key="pravilo_75",
+                            help="Ko gre BTC v trend, alt pa še ne, alt dobi 75 % za največ 40 dni ali do "
+                                 "svojega nakupa. Pri volatilnosti nad 90 % se pozicija zmanjša, tudi pri BTC.")
+        SIG = _signali(tuple(vsi), CENE, pravilo)
         kon_max = min(d.index[-1] for k, d in CENE.items() if k != "SPY").date()
         zac_min = SIG["BTC"][0].index[0].date()
 
@@ -454,7 +459,8 @@ def main() -> None:
 
     st.subheader(f"{idx[0].date()} do {idx[-1].date()}, {len(idx)} dni")
     st.caption(f"Provizija in zdrs {bps/100:.2f} % na stran. Uravnavanje {pog_ime}. "
-               f"Vsako sredstvo trguje po svojem signalu.")
+               + ("Alti kupijo tudi z BTC: 75 %, do 40 dni." if pravilo else
+                  "Vsako sredstvo trguje po svojem signalu."))
     if idx[-1].date() >= pd.Timestamp.now(tz="UTC").date():
         st.caption("Zadnji dan je današnji in še ni zaključen, zato se te številke med "
                    "dnevom premikajo. Za stabilen izpis izberi izstop na včeraj.")
